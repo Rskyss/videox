@@ -579,6 +579,39 @@ class DownloadJobTestCase(unittest.TestCase):
                     '720' if platform in ('youtube', 'bilibili') else 'best',
                 )
 
+    @mock.patch.object(app_module.threading, 'Thread')
+    def test_tiktok_job_never_uses_direct_media_url(self, _thread):
+        """TikTok CDN 直链缺 cookie，创建任务时必须清空 media_url，强制走 yt-dlp。"""
+        cdn = (
+            'https://v19-webapp-prime.us.tiktok.com/video/tos/alisg/'
+            'tos-alisg-pve-0037c001/example.mp4'
+        )
+        response = self.client.post('/download-jobs', json={
+            'url': 'https://www.tiktok.com/@test/video/123',
+            'platform': 'TikTok',
+            'media_url': cdn,
+            'is_dash': False,
+            'filename': 'tiktok.mp4',
+        })
+        self.assertEqual(response.status_code, 202)
+        job_id = response.get_json()['job_id']
+        with app_module.download_jobs_lock:
+            job = app_module.download_jobs[job_id]
+        self.assertEqual(job['platform'], 'tiktok')
+        self.assertIsNone(job['media_url'])
+
+    def test_tiktok_cdn_proxy_download_is_rejected(self):
+        cdn = (
+            'https://v19-webapp-prime.us.tiktok.com/video/tos/alisg/'
+            'tos-alisg-pve-0037c001/example.mp4'
+        )
+        response = self.client.get(
+            '/proxy-download',
+            query_string={'video_url': cdn, 'filename': 'x.mp4', 'is_dash': 'false'},
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('重新解析', response.get_json()['message'])
+
     def test_job_queue_is_bounded(self):
         now = time.time()
         with app_module.download_jobs_lock:

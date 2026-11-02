@@ -596,10 +596,14 @@ function handleDownload() {
         (videoInfo.page_url && /(?:youtube\.com|youtu\.be)/i.test(videoInfo.page_url));
     const isBilibili = videoInfo.platform === 'B站' ||
         (videoInfo.page_url && /(?:bilibili\.com|b23\.tv)/i.test(videoInfo.page_url));
+    // TikTok CDN 直链常要登录态，服务器上会 403；统一走后台任务用页面链接解析下载
+    const isTikTok = videoInfo.platform === 'TikTok' ||
+        (videoInfo.page_url && /tiktok\.com/i.test(videoInfo.page_url)) ||
+        (videoInfo.url && /tiktok\.com/i.test(videoInfo.url));
     const quality = (isYouTube || isBilibili) ? (selectedQuality() || '720') : 'best';
-    const needsMerge = isYouTube || isBilibili || isDash;
+    const needsServerJob = isYouTube || isBilibili || isTikTok || isDash;
 
-    if (needsMerge) {
+    if (needsServerJob) {
         startDownloadJob(videoInfo, filename, quality);
         return;
     }
@@ -718,7 +722,10 @@ async function startDownloadJob(videoInfo, filename, quality) {
                 url: videoInfo.page_url || videoInfo.url,
                 media_url: videoInfo.url,
                 platform: videoInfo.platform,
-                is_dash: Boolean(videoInfo.is_dash) || videoInfo.platform === 'YouTube' || videoInfo.platform === 'B站',
+                is_dash: Boolean(videoInfo.is_dash)
+                    || videoInfo.platform === 'YouTube'
+                    || videoInfo.platform === 'B站'
+                    || videoInfo.platform === 'TikTok',
                 expected_size: Number(videoInfo.size) || 0,
                 filename,
                 quality

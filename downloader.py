@@ -178,43 +178,64 @@ class VideoDownloader:
 
         resolved_browser = self._resolve_cookie_browser(url, cookies_from_browser)
         output_template = os.path.join(directory, "%(title)s.%(ext)s")
-        cmd = [YTDLP_CMD, url, "-o", output_template]
-        cmd.extend(self._platform_specific_args(url))
-        if resolved_browser:
-            cmd.extend(["--cookies-from-browser", resolved_browser])
         local_cookie = self._resolve_cookie_file(url)
-        if local_cookie:
-            cmd.extend(["--cookies", local_cookie])
-        if is_twitter_url(url):
-            cmd.extend(["--extractor-args", "twitter:multiple_video=1"])
-            cmd.extend(["-f", TWITTER_FORMAT_SELECTOR])
+        is_tiktok = self._is_tiktok_url(url)
+        if is_tiktok:
+            proxy_attempts: List[Optional[str]] = list(self.proxy_manager.get_proxies()[:1]) + [None]
+        else:
+            proxy_attempts = ['auto']
+
+        last_error = ''
         try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=300,
-                env=ytdlp_subprocess_env(),
-            )
-            if result.returncode == 0:
-                return {
-                    'success': True,
-                    'message': '视频下载成功'
-                }
-            else:
-                error_msg = result.stderr if result.stderr else result.stdout
-                error_parsed = self._parse_error(error_msg)
-                if is_douyin:
-                    suggestions = self._get_douyin_download_suggestions(url)
-                    if douyin_error_hint:
-                        error_parsed = f"DouyinService: {douyin_error_hint}\nyt-dlp: {error_parsed}\n\n💡 抖音下载建议:\n{suggestions}"
-                    else:
-                        error_parsed = f"{error_parsed}\n\n{suggestions}"
-                return {
-                    'success': False,
-                    'message': '下载失败',
-                    'error': error_parsed
-                }
+            for proxy in proxy_attempts:
+                cmd = [YTDLP_CMD, url, "-o", output_template]
+                if is_tiktok:
+                    cmd.extend(self._platform_specific_args(url, proxy=proxy))
+                else:
+                    cmd.extend(self._platform_specific_args(url))
+                if resolved_browser:
+                    cmd.extend(["--cookies-from-browser", resolved_browser])
+                if local_cookie:
+                    cmd.extend(["--cookies", local_cookie])
+                if is_twitter_url(url):
+                    cmd.extend(["--extractor-args", "twitter:multiple_video=1"])
+                    cmd.extend(["-f", TWITTER_FORMAT_SELECTOR])
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                    env=ytdlp_subprocess_env(),
+                )
+                if result.returncode == 0:
+                    return {
+                        'success': True,
+                        'message': '视频下载成功'
+                    }
+                last_error = result.stderr if result.stderr else result.stdout
+                error_lower = (last_error or '').lower()
+                can_fallback = is_tiktok and proxy is not None and any(
+                    token in error_lower for token in (
+                        'proxy', 'socks', 'curl: (97)', 'unable to download webpage',
+                        'unexpected response',
+                    )
+                )
+                if can_fallback:
+                    continue
+                break
+
+            error_parsed = self._parse_error(last_error)
+            if is_douyin:
+                suggestions = self._get_douyin_download_suggestions(url)
+                if douyin_error_hint:
+                    error_parsed = f"DouyinService: {douyin_error_hint}\nyt-dlp: {error_parsed}\n\n💡 抖音下载建议:\n{suggestions}"
+                else:
+                    error_parsed = f"{error_parsed}\n\n{suggestions}"
+            return {
+                'success': False,
+                'message': '下载失败',
+                'error': error_parsed
+            }
         except subprocess.TimeoutExpired:
             return {
                 'success': False,
@@ -409,15 +430,19 @@ class VideoDownloader:
         output_template = os.path.join(directory, "%(title)s.%(ext)s")
         local_cookie = self._resolve_cookie_file(url)
 
+        is_tiktok = self._is_tiktok_url(url)
         attempts = []
         if is_youtube:
             attempts.extend(self.proxy_manager.get_proxies()[:3])
+            attempts.append(None)
+        elif is_tiktok:
+            attempts.extend(self.proxy_manager.get_proxies()[:1])
             attempts.append(None)
         else:
             attempts.append(None)
 
         for attempt_index, proxy in enumerate(attempts):
-            if is_youtube and attempt_index > 0:
+            if (is_youtube or is_tiktok) and attempt_index > 0:
                 yield {
                     'status': 'progress',
                     'percent': 0,
@@ -428,6 +453,8 @@ class VideoDownloader:
             # 根据策略添加YouTube参数
             if is_youtube:
                 cmd.extend(self.youtube_args(proxy))
+            elif is_tiktok:
+                cmd.extend(self._platform_specific_args(url, proxy=proxy))
             else:
                 cmd.extend(self._platform_specific_args(url))
             if resolved_browser and not local_cookie:
@@ -565,20 +592,29 @@ class VideoDownloader:
         if proxy:
             args.extend(['--proxy', proxy])
 
-    def _platform_specific_args(self, url: str):
+    def _is_tiktok_url(self, url: str) -> bool:
+        return 'tiktok.com' in url.lower()
+
+    def _platform_specific_args(self, url: str, proxy: Optional[str] = 'auto'):
         """
-        生成平台特定的参数
-        注意：此方法用于非下载场景（如解析），保持原有行为
+        生成平台特定的参数。
+        proxy:
+          - 'auto': TikTok 使用已配置的首个代理（兼容旧行为）
+          - 字符串: 使用该代理
+          - None: 不使用代理（直连回退）
         """
         args = []
         if self._is_douyin_url(url):
             args.extend(self.douyin_headers)
         if self._is_youtube_url(url):
             args.extend(self.youtube_args(self.proxy_manager.get_next_proxy()))
-        # TikTok 对机房 IP 常直接 403，解析时走住宅代理并启用浏览器伪装
-        if 'tiktok.com' in url.lower():
+        # TikTok 对机房 IP 常直接 403，优先住宅代理 + 浏览器伪装；代理失败时可直连回退
+        if self._is_tiktok_url(url):
             args.extend(['--no-update', '--impersonate', 'chrome'])
-            self._append_proxy_args(args)
+            if proxy == 'auto':
+                self._append_proxy_args(args)
+            elif proxy:
+                args.extend(['--proxy', proxy])
         if self._is_bilibili_url(url):
             args.extend([
                 '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -827,6 +863,7 @@ class VideoDownloader:
             resolved_browser = self._resolve_cookie_browser(url, cookies_from_browser)
             local_cookie = self._resolve_cookie_file(url)
 
+            is_tiktok = self._is_tiktok_url(url)
             if is_youtube:
                 routes = []
                 for proxy in self.proxy_manager.get_proxies()[:2]:
@@ -838,6 +875,10 @@ class VideoDownloader:
                     (None, 'web_safari'),
                     (None, 'tv'),
                 ])
+            elif is_tiktok:
+                # 先走代理，SOCKS/网页异常时再直连回退
+                routes = [(proxy, None) for proxy in self.proxy_manager.get_proxies()[:1]]
+                routes.append((None, None))
             else:
                 routes = [(None, None)]
 
@@ -847,6 +888,9 @@ class VideoDownloader:
                 cmd = [YTDLP_CMD, "-j", "--no-playlist", "--no-update"]
                 if is_youtube:
                     cmd.extend(self.youtube_args(proxy, client))
+                elif is_tiktok:
+                    cmd.extend(self._platform_specific_args(url, proxy=proxy))
+                    # 不加 -f 限制：拿到完整格式列表，才能按 360/720/1080 分别估算体积
                 else:
                     cmd.extend(self._platform_specific_args(url))
                     # 不加 -f 限制：拿到完整格式列表，才能按 360/720/1080 分别估算体积
@@ -871,12 +915,14 @@ class VideoDownloader:
                 if result.returncode == 0:
                     break
 
-                # 机器人校验和 EJS 挑战偶尔会瞬时失败，允许自动重试。
+                # 机器人校验、代理瞬时失败和 EJS 挑战偶尔会失败，允许切换线路重试。
                 error_msg = result.stderr if result.stderr else result.stdout
                 error_lower = error_msg.lower()
                 is_retryable = any(token in error_lower for token in (
                     'bot', 'sign in', 'nchallengeinput', 'challenge solver',
                     'could not solve',
+                    'proxy', 'socks', 'curl: (97)', 'unable to download webpage',
+                    'unexpected response',
                 ))
 
                 if route_index == len(routes) - 1 or not is_retryable:

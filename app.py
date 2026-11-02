@@ -252,7 +252,10 @@ def _platform_download_command(job, output_base: str, proxy=None, client=None):
     ]
     if platform == 'bilibili':
         cmd.append('--force-ipv4')
-    cmd.extend(downloader._platform_specific_args(source_url))
+    if platform == 'tiktok':
+        cmd.extend(downloader._platform_specific_args(source_url, proxy=proxy))
+    else:
+        cmd.extend(downloader._platform_specific_args(source_url))
     if platform == 'twitter':
         cmd.extend(['--extractor-args', 'twitter:multiple_video=1'])
     cookie_file = downloader._resolve_cookie_file(source_url)
@@ -384,6 +387,10 @@ def _run_download_job(job_id: str) -> None:
             for proxy in downloader.proxy_manager.get_proxies()[:3]:
                 routes.extend(((proxy, 'web_safari'), (proxy, 'android_vr')))
             routes.extend(((None, 'web_safari'), (None, 'android_vr'), (None, 'tv')))
+        elif job['platform'] == 'tiktok':
+            # 住宅代理偶发 SOCKS 失败时回退直连（本机可达 TikTok 时）
+            routes = [(proxy, None) for proxy in downloader.proxy_manager.get_proxies()[:1]]
+            routes.append((None, None))
         last_error = 'Download failed'
 
         for attempt, (proxy, client) in enumerate(routes, start=1):
@@ -522,8 +529,10 @@ def _run_download_job(job_id: str) -> None:
 
             last_error = _download_failure_summary(output_tail) or 'Download failed'
             retryable = any(token in last_error.lower() for token in (
-                'bot', 'sign in', 'challenge', 'proxy', 'timeout', 'timed out',
+                'bot', 'sign in', 'challenge', 'proxy', 'socks', 'curl: (97)',
+                'timeout', 'timed out',
                 'connection', 'network', 'http error 403', 'http error 429',
+                'unable to download webpage', 'unexpected response',
                 'requested format is not available', 'only images are available',
                 'no video formats found',
                 # B站等平台常见的连接中途被掐断，属于可重试的瞬时网络问题
@@ -997,14 +1006,30 @@ def proxy_download():
     try:
         # 解码URL
         video_url = unquote(video_url)
-        
+
+        # TikTok CDN 直链缺登录态会 403；仅页面/短链交给 yt-dlp，CDN 一律拒绝直拉。
+        if 'tiktok' in video_url.lower():
+            parsed_tiktok = urlparse(video_url)
+            hostname = (parsed_tiktok.hostname or '').lower()
+            path = parsed_tiktok.path or ''
+            is_tiktok_page = hostname in (
+                'www.tiktok.com', 'tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com', 'm.tiktok.com',
+            ) or bool(re.search(r'/(@[\w.-]+/)?video/\d+', path)) or path.startswith('/t/')
+            if is_tiktok_page:
+                return download_with_ytdlp(video_url, filename, quality=quality)
+            return jsonify({
+                'success': False,
+                'message': 'TikTok 请重新解析后点击下载',
+                'error': 'TikTok CDN direct download is disabled; use parse + download button',
+            }), 409
+
         # 对于DASH格式，使用yt-dlp下载并合并
         if is_dash:
             return download_with_ytdlp(video_url, filename, quality=quality)
-        
+
         # 非DASH格式，直接代理下载
         return proxy_direct_download(video_url, filename)
-        
+
     except Exception as e:
         return jsonify({
             'success': False,
@@ -1059,7 +1084,11 @@ def create_download_job():
         quality = 'best'
 
     # DASH/HLS 必须交给 yt-dlp 合并；普通媒体直链则可按字节精确计进度。
-    safe_media_url = None if is_dash else _safe_direct_media_url(media_url, platform)
+    # TikTok CDN 直链通常需要 tt_chain_token 等 cookie，服务器直拉会 403，统一走 yt-dlp。
+    if platform == 'tiktok' or is_dash:
+        safe_media_url = None
+    else:
+        safe_media_url = _safe_direct_media_url(media_url, platform)
 
     job_id = uuid.uuid4().hex
     job_dir = os.path.join(DOWNLOAD_JOB_ROOT, job_id)

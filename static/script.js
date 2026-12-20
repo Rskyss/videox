@@ -47,6 +47,8 @@ const translations = {
         'no-video-info': '没有可下载的视频信息',
         'download-started': '下载已开始，请在浏览器下载栏查看',
         'download-fetching-cdn': '正在获取视频…',
+        'download-retrying': '连接中断，正在续传…',
+        'download-incomplete': '未能收齐视频，请重试下载',
         'download-merging': '服务器正在合并视频和音频流',
         'download-processing': '服务器处理中',
         'download-btn-retry': '重新下载',
@@ -120,6 +122,8 @@ const translations = {
         'no-video-info': 'No video information available for download',
         'download-started': 'Download started — check your browser download bar',
         'download-fetching-cdn': 'Fetching video…',
+        'download-retrying': 'Connection interrupted. Resuming…',
+        'download-incomplete': 'Incomplete video. Please retry the download.',
         'download-merging': 'Server is merging video and audio streams',
         'download-processing': 'Server processing',
         'download-btn-retry': 'Re-download',
@@ -618,6 +622,10 @@ function handleDownload() {
     }
 
     const proxyUrl = `/proxy-download?video_url=${encodeURIComponent(videoInfo.url)}&filename=${encodeURIComponent(filename)}&is_dash=false`;
+    if (videoInfo.platform === '抖音' || videoInfo.platform === 'Douyin') {
+        downloadWithResume(proxyUrl, filename);
+        return;
+    }
     startBrowserDownload(proxyUrl, filename, false);
 }
 
@@ -640,30 +648,161 @@ function reportWebDownload(platform, event) {
     }
 }
 
+// 大文件交回浏览器原生下载管理器，避免在移动端无限累积内存。
+const MAX_BUFFERED_DOWNLOAD = 128 * 1024 * 1024;
+
+async function readVideoStream(url, options, onHeaders, onChunk, direct = false) {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    let idleTimer;
+    let speedTimer;
+    let windowBytes = 0;
+    function resetIdle() {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(abort, direct ? 8000 : 30000);
+    }
+    resetIdle();
+    try {
+        const response = await fetch(url, { ...options, signal: controller.signal });
+        const type = response.headers.get('Content-Type') || '';
+        if (!response.ok || /text\/html|application\/json/i.test(type)) {
+            throw new Error('Invalid media response');
+        }
+        onHeaders(response);
+        if (direct) {
+            speedTimer = setInterval(() => {
+                if (windowBytes < 128 * 1024 * 8) abort();
+                windowBytes = 0;
+            }, 8000);
+        }
+        if (!response.body?.getReader) {
+            onChunk(new Uint8Array(await (await response.blob()).arrayBuffer()));
+            return;
+        }
+        const reader = response.body.getReader();
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) return;
+            if (!value.length) continue;
+            windowBytes += value.length;
+            resetIdle();
+            onChunk(value);
+        }
+    } finally {
+        clearTimeout(idleTimer);
+        clearInterval(speedTimer);
+        controller.abort();
+    }
+}
+
+function saveVideoBlob(blob, filename) {
+    const blobUrl = URL.createObjectURL(blob);
+    startBrowserDownload(blobUrl, filename, false);
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+}
+
 async function startXiaohongshuCdnDownload(directUrl, filename) {
     setDownloadingState(true);
     clearError();
     showEnvAlert(t('download-fetching-cdn'), 'success');
-
     try {
-        const response = await fetch(directUrl, {
-            method: 'GET',
+        const chunks = [];
+        let expected = 0;
+        let received = 0;
+        await readVideoStream(directUrl, {
             mode: 'cors',
             credentials: 'omit',
             referrerPolicy: 'no-referrer',
-        });
-        if (!response.ok) {
-            throw new Error(`cdn_http_${response.status}`);
-        }
-        const blob = await response.blob();
-        const blobUrl = URL.createObjectURL(blob);
-        startBrowserDownload(blobUrl, filename, false);
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        }, response => {
+            expected = Number(response.headers.get('Content-Length'));
+            if (response.status !== 200 || expected > MAX_BUFFERED_DOWNLOAD) throw new Error('Use proxy');
+        }, chunk => {
+            received += chunk.length;
+            if (received > MAX_BUFFERED_DOWNLOAD) throw new Error('Use proxy');
+            chunks.push(chunk);
+        }, true);
+        if (!received || (expected && expected !== received)) throw new Error('Incomplete video');
+        saveVideoBlob(new Blob(chunks, { type: 'video/mp4' }), filename);
         reportWebDownload('xiaohongshu', 'success');
     } catch (error) {
-        // 直连失败走服务器代理，那条链路由服务器自己记账，这里不重复上报
+        // 直连失败走服务器代理，由服务器记账，丢弃未收齐的直连数据。
         const proxyUrl = `/proxy-download?video_url=${encodeURIComponent(directUrl)}&filename=${encodeURIComponent(filename)}&is_dash=false`;
         startBrowserDownload(proxyUrl, filename, false);
+    }
+}
+
+async function fetchResumableFile(url, expectedSize = 0) {
+    const chunks = [];
+    let received = 0;
+    let total = expectedSize;
+    let validator = '';
+    for (let attempt = 0; attempt < 4; attempt++) {
+        if (total > MAX_BUFFERED_DOWNLOAD) return null;
+        if (attempt) {
+            showEnvAlert(t('download-retrying'), 'success');
+            await sleep(500 * 2 ** (attempt - 1));
+        }
+        const headers = { Range: `bytes=${received}-` };
+        if (received && validator) headers['If-Range'] = validator;
+        try {
+            await readVideoStream(url, { headers, cache: 'no-store' }, response => {
+                const tag = response.headers.get('ETag') || response.headers.get('Last-Modified');
+                if (response.status === 206) {
+                    const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get('Content-Range'));
+                    if (!range || Number(range[1]) !== received || Number(range[2]) + 1 !== Number(range[3])
+                        || (total && total !== Number(range[3])) || (validator && tag && validator !== tag)) {
+                        throw new Error('Invalid resume range');
+                    }
+                    total = Number(range[3]);
+                } else if (response.status === 200) {
+                    // 源站忽略 Range 时只能从头接收，不能拼接旧前缀。
+                    chunks.length = 0;
+                    received = 0;
+                    total = expectedSize || Number(response.headers.get('Content-Length'));
+                } else {
+                    throw new Error('Invalid download status');
+                }
+                validator = tag;
+                if (total > MAX_BUFFERED_DOWNLOAD) throw new Error('Use browser');
+            }, chunk => {
+                if (received + chunk.length > MAX_BUFFERED_DOWNLOAD) {
+                    total = Infinity;
+                    throw new Error('Use browser');
+                }
+                if (total && received + chunk.length > total) throw new Error('Oversized response');
+                chunks.push(chunk);
+                received += chunk.length;
+            });
+            if (received && (!total || received === total)) return new Blob(chunks, { type: 'video/mp4' });
+        } catch (error) {
+            if (total > MAX_BUFFERED_DOWNLOAD) return null;
+            if (total && received === total) break;
+        }
+    }
+    throw new Error(t('download-incomplete'));
+}
+
+async function downloadWithResume(url, filename, jobSize = null) {
+    setDownloadingState(true);
+    clearError();
+    showEnvAlert(t('download-fetching-cdn'), 'success');
+    const isJob = jobSize !== null;
+    const fileUrl = isJob ? url + '?resume=1' : url;
+    try {
+        const blob = await fetchResumableFile(fileUrl, jobSize || 0);
+        resetDownloadProgress();
+        if (!blob) {
+            startBrowserDownload(fileUrl, filename, false);
+            return;
+        }
+        saveVideoBlob(blob, filename);
+        // 确认收齐才释放服务端文件。确认请求丢失时由过期清理兜底。
+        if (isJob) fetch(url, { method: 'DELETE', keepalive: true }).catch(() => {});
+    } catch (error) {
+        setDownloadingState(false);
+        resetDownloadProgress();
+        hideEnvAlert();
+        showError(t('download-incomplete'));
     }
 }
 
@@ -752,6 +891,11 @@ async function startDownloadJob(videoInfo, filename, quality) {
             updateJobProgress(job.status, job.progress, job.message, job.progress_known !== false);
             if (job.status === 'ready' && job.download_url) {
                 updateJobProgress('ready', 100, t('download-ready'), true);
+                if (videoInfo.platform === 'YouTube' || /(?:youtube\.com|youtu\.be)/i.test(videoInfo.page_url)) {
+                    appState.downloadJobId = null;
+                    await downloadWithResume(job.download_url, filename, Number(job.file_size) || 0);
+                    return;
+                }
                 const link = document.createElement('a');
                 link.href = job.download_url;
                 link.download = filename;

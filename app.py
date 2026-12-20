@@ -18,7 +18,7 @@ import uuid
 import http.cookiejar
 
 # 第三方库导入
-from flask import Flask, render_template, request, jsonify, Response, stream_with_context, send_from_directory
+from flask import Flask, render_template, request, jsonify, Response, stream_with_context, send_file, send_from_directory
 import requests
 from urllib.parse import unquote, quote, urlparse
 
@@ -1164,49 +1164,52 @@ def get_download_job(job_id):
     return response
 
 
-@app.route('/download-jobs/<job_id>/file', methods=['GET'])
+@app.route('/download-jobs/<job_id>/file', methods=['GET', 'DELETE'])
 def download_job_file(job_id):
-    """流式发送已完成文件；响应结束后清理临时文件。"""
+    """分段取件由浏览器确认收齐后删除，未确认的任务按原 TTL 回收。"""
     with download_jobs_lock:
         job = download_jobs.get(job_id)
         if job is None:
             return jsonify({'success': False, 'message': '下载任务不存在或已过期'}), 404
         if job.get('status') != 'ready':
             return jsonify({'success': False, 'message': '文件尚未处理完成'}), 409
-        file_path = job.get('file_path')
-        filename = job.get('filename') or 'video.mp4'
-        job['status'] = 'serving'
+        if request.method == 'DELETE':
+            download_jobs.pop(job_id)
         job['updated_at'] = time.time()
 
-    if not file_path or not os.path.isfile(file_path):
+    if request.method == 'DELETE':
+        _remove_download_job_files(job)
+        return '', 204
+
+    try:
+        response = send_file(
+            job['file_path'], mimetype='video/mp4', as_attachment=True,
+            download_name=job.get('filename') or 'video.mp4', conditional=True, etag=job_id,
+        )
+    except FileNotFoundError:
         _set_download_job(job_id, status='error', message='下载文件已失效', error='File not found')
         return jsonify({'success': False, 'message': '下载文件已失效，请重新创建任务'}), 410
 
-    file_size = os.path.getsize(file_path)
-    encoded_filename = quote(filename)
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Accept-Ranges'] = 'bytes'
+    response.headers['X-Accel-Buffering'] = 'no'
+    if request.method == 'HEAD' or request.headers.get('Range') or request.args.get('resume') == '1':
+        return response
 
-    def generate_file():
+    # 兼容旧客户端整文件 GET，只有成功读到 EOF 才删除。
+    source = response.response
+
+    def legacy_stream():
         try:
-            with open(file_path, 'rb') as handle:
-                while True:
-                    chunk = handle.read(1024 * 512)
-                    if not chunk:
-                        break
-                    yield chunk
-        finally:
+            yield from source
             with download_jobs_lock:
                 completed_job = download_jobs.pop(job_id, None)
             _remove_download_job_files(completed_job)
+        finally:
+            source.close()
 
-    return Response(
-        stream_with_context(generate_file()),
-        mimetype='video/mp4',
-        headers={
-            'Content-Disposition': f"attachment; filename*=UTF-8''{encoded_filename}",
-            'Content-Length': str(file_size),
-            'Cache-Control': 'no-store',
-        },
-    )
+    response.response = legacy_stream()
+    return response
 
 
 def proxy_direct_download(video_url: str, filename: str):
@@ -1332,6 +1335,7 @@ def _open_douyin_range(
     session = requests.Session()
     session.trust_env = trust_env
     request_headers = dict(headers)
+    request_headers['Accept-Encoding'] = 'identity'
     request_headers['Range'] = f'bytes={offset}-'
     if offset > 0 and validator:
         request_headers['If-Range'] = validator
@@ -1351,6 +1355,13 @@ def _open_douyin_range(
             raise requests.RequestException(
                 f'CDN did not honor Range resume at byte {offset}'
             )
+        if response.status_code == 206:
+            match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''), re.I)
+            if not match or int(match[1]) != offset or not offset <= int(match[2]) < int(match[3]):
+                raise requests.RequestException('Invalid CDN resume range')
+            current = response.headers.get('ETag') or response.headers.get('Last-Modified')
+            if validator and current and current != validator:
+                raise requests.RequestException('CDN file changed while resuming download')
         return session, response
     except Exception:
         if response is not None:
@@ -1364,17 +1375,33 @@ def _resumable_douyin_download(video_url: str, filename: str, headers, cookies):
     # 保持现有系统代理为首选；只有连接持续低速/中断时才切换直连，再交替重试。
     route_modes = (True, False, True, False)[:DIRECT_DOWNLOAD_RECONNECT_ATTEMPTS]
     route_index = 0
-    offset = 0
-    session, response = _open_douyin_range(
-        video_url,
-        headers,
-        cookies,
-        offset=0,
-        trust_env=route_modes[route_index],
-    )
+    requested = request.headers.get('Range')
+    match = re.fullmatch(r'bytes=(\d+)-(\d*)', requested, re.I) if requested else None
+    if requested and (not match or (match[2] and int(match[2]) < int(match[1]))):
+        return Response(status=416)
+    start = offset = int(match[1]) if match else 0
+    validator = request.headers.get('If-Range', '')
+
+    def open_route():
+        nonlocal route_index
+        while True:
+            try:
+                return _open_douyin_range(
+                    video_url, headers, cookies, offset=offset,
+                    trust_env=route_modes[route_index], validator=validator,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                if route_index + 1 >= len(route_modes):
+                    raise
+                route_index += 1
+
+    session, response = open_route()
     total_size = _content_range_total(response)
     supports_resume = response.status_code == 206 and total_size > 0
-    validator = response.headers.get('ETag') or response.headers.get('Last-Modified') or ''
+    validator = response.headers.get('ETag') or response.headers.get('Last-Modified') or validator
+    end = total_size
+    if supports_resume and match and match[2]:
+        end = min(total_size, int(match[2]) + 1)
 
     def generate():
         nonlocal route_index, offset, session, response
@@ -1389,11 +1416,13 @@ def _resumable_douyin_download(video_url: str, filename: str, headers, cookies):
                     ):
                         if not chunk:
                             continue
+                        if end:
+                            chunk = chunk[:end - offset]
                         yield chunk
                         offset += len(chunk)
                         route_bytes += len(chunk)
 
-                        if total_size and offset >= total_size:
+                        if total_size and offset >= end:
                             return
 
                         elapsed = time.monotonic() - route_started_at
@@ -1410,7 +1439,7 @@ def _resumable_douyin_download(video_url: str, filename: str, headers, cookies):
                             reconnect_reason = '持续低速'
                             break
                     else:
-                        if not total_size or offset >= total_size:
+                        if not total_size or offset >= end:
                             return
                         reconnect_reason = '连接提前结束'
                 except Exception as exc:
@@ -1430,14 +1459,7 @@ def _resumable_douyin_download(video_url: str, filename: str, headers, cookies):
                     'system-proxy' if route_modes[route_index] else 'direct',
                     reconnect_reason,
                 )
-                session, response = _open_douyin_range(
-                    video_url,
-                    headers,
-                    cookies,
-                    offset=offset,
-                    trust_env=route_modes[route_index],
-                    validator=validator,
-                )
+                session, response = open_route()
                 resumed_total = _content_range_total(response)
                 if resumed_total and resumed_total != total_size:
                     raise requests.RequestException(
@@ -1459,7 +1481,7 @@ def _resumable_douyin_download(video_url: str, filename: str, headers, cookies):
             _track_web_download('douyin', False)
             raise
         finally:
-            if completed:
+            if completed and end == total_size:
                 _track_web_download('douyin', True)
 
     encoded_filename = quote(filename)
@@ -1469,10 +1491,19 @@ def _resumable_douyin_download(video_url: str, filename: str, headers, cookies):
         'Cache-Control': 'no-cache',
     }
     if total_size:
-        response_headers['Content-Length'] = str(total_size)
+        response_headers['Content-Length'] = str(end - start)
+    if supports_resume:
+        response_headers['Accept-Ranges'] = 'bytes'
+        for name in ('ETag', 'Last-Modified'):
+            if response.headers.get(name):
+                response_headers[name] = response.headers[name]
+        if requested:
+            response_headers['Content-Range'] = f'bytes {start}-{end - 1}/{total_size}'
+    response_headers['X-Accel-Buffering'] = 'no'
 
     return Response(
         stream_with_context(generate_with_stats()),
+        status=206 if requested and supports_resume else 200,
         mimetype='video/mp4',
         headers=response_headers,
     )

@@ -83,6 +83,28 @@ class PublicMediaTests(unittest.TestCase):
         self.assertEqual(app._platform_from_media_url(media), 'xiaohongshu')
         self.assertEqual(app.get_platform_referer(media), 'https://www.rednote.com/')
 
+    def test_regional_error_retries_only_same_public_note(self):
+        rednote = PAGE.replace('xiaohongshu.com', 'rednote.com')
+        self.dl.proxy_manager.get_proxies = lambda: ['socks5://example.org:1080']
+        self.get.side_effect = [response(location=PAGE), response(location=rednote),
+                                response(location='/website-login/error?error_code=300011')]
+        with patch('curl_cffi.requests.get', return_value=mobile()) as retry:
+            result = self.dl.parse_video_info('https://xhslink.cn/o/abc')
+        self.assertTrue(result['success'], result)
+        self.assertEqual(retry.call_args.args[0], rednote)
+        self.assertFalse(retry.call_args.kwargs['allow_redirects'])
+        self.assertEqual(retry.call_args.kwargs['proxy'], 'socks5://example.org:1080')
+        self.assertNotIn('cookies', retry.call_args.kwargs)
+
+    def test_share_timeout_retries_proxy_but_rejects_mismatched_note(self):
+        self.dl.proxy_manager.get_proxies = lambda: ['socks5://example.org:1080']
+        self.get.side_effect = [response(location=PAGE), requests.Timeout()]
+        with patch('curl_cffi.requests.get', return_value=mobile('0' * 24)) as retry:
+            result = self.dl.parse_video_info('https://xhslink.cn/o/abc')
+        self.assertEqual(retry.call_count, 1)
+        self.assertFalse(result['success'])
+        self.assertNotIn('example.org', result['error'])
+
     def test_second_redirect_cannot_change_note_or_domain(self):
         for target in (PAGE.replace(NOTE, '1' * 24), PAGE.replace('xiaohongshu.com', 'example.org')):
             self.get.side_effect = [response(location=PAGE), response(location=target)]

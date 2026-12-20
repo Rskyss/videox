@@ -742,8 +742,13 @@ async function fetchResumableFile(url, expectedSize = 0) {
             showEnvAlert(t('download-retrying'), 'success');
             await sleep(500 * 2 ** (attempt - 1));
         }
-        const headers = { Range: `bytes=${received}-` };
-        if (received && validator) headers['If-Range'] = validator;
+        // 部分反向代理会过滤标准 Range 请求头，同源下载额外传递一份。
+        const range = `bytes=${received}-`;
+        const headers = { Range: range, 'X-Download-Range': range };
+        if (received && validator) {
+            headers['If-Range'] = validator;
+            headers['X-Download-If-Range'] = validator;
+        }
         try {
             await readVideoStream(url, { headers, cache: 'no-store' }, response => {
                 const tag = response.headers.get('ETag') || response.headers.get('Last-Modified');

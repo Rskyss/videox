@@ -1164,6 +1164,17 @@ def get_download_job(job_id):
     return response
 
 
+def _restore_download_range():
+    """部分反向代理会移除 Range / If-Range。仅在下载接口恢复同源客户端的单段请求。"""
+    fallback = request.headers.get('X-Download-Range', '')
+    if not re.fullmatch(r'bytes=\d{1,19}-', fallback):
+        return
+    if request.environ.setdefault('HTTP_RANGE', fallback) == fallback:
+        validator = request.headers.get('X-Download-If-Range')
+        if validator:
+            request.environ.setdefault('HTTP_IF_RANGE', validator)
+
+
 @app.route('/download-jobs/<job_id>/file', methods=['GET', 'DELETE'])
 def download_job_file(job_id):
     """分段取件由浏览器确认收齐后删除，未确认的任务按原 TTL 回收。"""
@@ -1181,6 +1192,7 @@ def download_job_file(job_id):
         _remove_download_job_files(job)
         return '', 204
 
+    _restore_download_range()
     try:
         response = send_file(
             job['file_path'], mimetype='video/mp4', as_attachment=True,
@@ -1252,16 +1264,21 @@ def proxy_direct_download(video_url: str, filename: str):
                 cookies_dict or None,
             )
         
-        # 发起流式请求（TikTok需要cookies）
-        resp = requests.get(
-            video_url, 
-            headers=headers, 
-            cookies=cookies_dict if cookies_dict else None,
-            stream=True, 
-            timeout=60
-        )
+        # 小红书直连已经等待过一次，代理建连超时后只重试一次，不重复发送已交付的数据。
+        is_xhs = _host_matches_domains(hostname, PLATFORM_MEDIA_DOMAINS['xiaohongshu'])
+        attempts = 2 if is_xhs else 1
+        for attempt in range(attempts):
+            try:
+                resp = requests.get(
+                    video_url, headers=headers, cookies=cookies_dict or None,
+                    stream=True, timeout=(4, 8) if is_xhs else 60,
+                )
+                break
+            except (requests.Timeout, requests.ConnectionError):
+                if attempt + 1 == attempts:
+                    raise
         resp.raise_for_status()
-        
+
         # 获取文件大小
         content_length = resp.headers.get('Content-Length')
         
@@ -1375,6 +1392,7 @@ def _resumable_douyin_download(video_url: str, filename: str, headers, cookies):
     # 保持现有系统代理为首选；只有连接持续低速/中断时才切换直连，再交替重试。
     route_modes = (True, False, True, False)[:DIRECT_DOWNLOAD_RECONNECT_ATTEMPTS]
     route_index = 0
+    _restore_download_range()
     requested = request.headers.get('Range')
     match = re.fullmatch(r'bytes=(\d+)-(\d*)', requested, re.I) if requested else None
     if requested and (not match or (match[2] and int(match[2]) < int(match[1]))):

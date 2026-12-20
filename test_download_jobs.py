@@ -741,6 +741,21 @@ class DownloadJobTestCase(unittest.TestCase):
         self.assertEqual(self.client.delete(url).status_code, 204)
         self.assertEqual(self.client.get(url).status_code, 404)
 
+    def test_job_resume_when_reverse_proxy_strips_standard_range(self):
+        url = self.ready_file()
+        with self.client.get(url, headers={'X-Download-Range': 'bytes=599998-'}) as tail:
+            self.assertEqual(tail.status_code, 206)
+            self.assertEqual(tail.data, b'ij')
+
+    def test_douyin_resume_when_reverse_proxy_strips_standard_range(self):
+        session = _RangeSession(_RangeResponse('bytes 2-4/5', [b'234']))
+        with mock.patch.object(app_module.requests, 'Session', return_value=session):
+            with self.client.get('/proxy-download', query_string={'video_url': 'https://aweme.snssdk.com/test'},
+                                 headers={'X-Download-Range': 'bytes=2-', 'X-Download-If-Range': '"v1"'}) as tail:
+                self.assertEqual(tail.status_code, 206)
+                self.assertEqual(tail.data, b'234')
+                self.assertEqual(session.requests[0][1]['headers']['If-Range'], '"v1"')
+
     def test_file_interrupted_legacy_get_can_resume(self):
         url = self.ready_file()
         with self.client.get(url) as initial:
@@ -754,6 +769,21 @@ class DownloadJobTestCase(unittest.TestCase):
             response = app_module.proxy_direct_download('https://aweme.snssdk.com/test', 'test.mp4')
             with app_module.app.make_response(response) as result:
                 return result.status_code, result.headers, result.data
+
+    def test_xhs_proxy_retries_timeout_before_headers(self):
+        media = _RangeResponse('', [b'test'], status_code=200)
+        media.headers = {'Content-Length': '4'}
+        with mock.patch.object(app_module.requests, 'get', side_effect=[
+            app_module.requests.Timeout(), media,
+        ]) as get:
+            with self.client.get('/proxy-download', query_string={
+                'video_url': 'https://sns-video-v6.xhscdn.com/test.mp4',
+            }) as result:
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.data, b'test')
+                self.assertTrue(media.closed)
+        self.assertEqual(get.call_count, 2)
+        self.assertLessEqual(get.call_args.kwargs['timeout'][1], 10)
 
     def test_douyin_browser_resume_and_transient_reopen(self):
         initial = _RangeSession(_RangeResponse('bytes 3-9/10', [b'34']))

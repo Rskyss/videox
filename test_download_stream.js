@@ -52,6 +52,8 @@ test('resumes a truncated response at the first missing byte', async () => {
     assert.equal(await file.text(), 'abcdef');
     assert.equal(requests[0].Range, 'bytes=0-');
     assert.equal(requests[1].Range, 'bytes=3-');
+    assert.equal(requests[1]['X-Download-Range'], 'bytes=3-');
+    assert.equal(requests[1]['X-Download-If-Range'], '"video"');
     assert.equal(requests[1]['If-Range'], '"video"');
 });
 

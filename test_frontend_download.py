@@ -59,6 +59,15 @@ class FrontendDownloadContractTestCase(unittest.TestCase):
         self.assertIn('isBilibili', self.script)
         self.assertIn('(isYouTube || isBilibili)', self.script)
 
+    def test_tiktok_always_uses_server_download_job(self):
+        """TikTok CDN 直链缺 cookie 会 403，必须走后台任务而不是 /proxy-download。"""
+        self.assertIn('isTikTok', self.script)
+        self.assertIn('needsServerJob', self.script)
+        self.assertRegex(
+            self.script,
+            r'const needsServerJob = isYouTube \|\| isBilibili \|\| isTikTok \|\| isDash;',
+        )
+
     def test_size_display_updates_when_quality_changes(self):
         self.assertIn('updateSizeForSelectedQuality()', self.script)
         self.assertIn('function updateSizeForSelectedQuality', self.script)

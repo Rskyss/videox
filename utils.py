@@ -129,7 +129,7 @@ def is_twitter_url(url: str) -> bool:
 # 已知视频平台列表（用于智能URL提取）
 KNOWN_PLATFORMS = [
     'douyin.com',
-    'xiaohongshu.com', 'xhslink.com',
+    'xiaohongshu.com', 'xhslink.com', 'xhslink.cn',
     'ixigua.com',
     'tiktok.com',
     'bilibili.com', 'b23.tv',
@@ -167,6 +167,10 @@ def extract_url_from_text(text: str) -> Tuple[bool, str, str]:
     # 2. 长度检查（防止过长输入）
     if len(text) > 10000:
         return False, "", "输入文本过长"
+
+    # 复制的小红书分享文案可能省略协议。
+    text = re.sub(r'(?<![a-z0-9./_-])(xhslink\.(?:cn|com)/[a-z0-9_-]+/)', r'https://\1',
+                  text, flags=re.I)
 
     # 3. 检查是否是纯URL（向后兼容）
     url_pattern_full = re.compile(
@@ -221,7 +225,7 @@ def get_platform_name(url: str) -> str:
 
     if 'douyin.com' in url_lower:
         return '抖音'
-    elif 'xiaohongshu.com' in url_lower or 'xhslink.com' in url_lower:
+    elif 'xiaohongshu.com' in url_lower or 'xhslink.com' in url_lower or 'xhslink.cn' in url_lower:
         return '小红书'
     elif 'ixigua.com' in url_lower:
         return '西瓜视频'

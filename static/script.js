@@ -425,6 +425,7 @@ function thumbnailSrc(thumbnail) {
     const needsProxy = thumbnail.includes('hdslb.com') ||
         thumbnail.includes('bilivideo.com') ||
         thumbnail.includes('xhscdn.com') ||
+        thumbnail.includes('rednotecdn.com') ||
         thumbnail.includes('xiaohongshu.com');
     return needsProxy ? `/proxy-thumbnail?url=${encodeURIComponent(thumbnail)}` : thumbnail;
 }
@@ -561,7 +562,7 @@ function isXiaohongshuVideo(videoInfo) {
     }
     const pageUrl = videoInfo.page_url || '';
     const mediaUrl = videoInfo.url || '';
-    return /(?:xiaohongshu\.com|xhslink\.com)/i.test(pageUrl) || /xhscdn\.com/i.test(mediaUrl);
+    return /(?:xiaohongshu\.com|xhslink\.(?:com|cn))/i.test(pageUrl) || /(?:xhscdn|rednotecdn)\.com/i.test(mediaUrl);
 }
 
 function toHttpsMediaUrl(url) {
@@ -573,8 +574,8 @@ function toHttpsMediaUrl(url) {
 
 function isTrustedXiaohongshuMediaUrl(url) {
     try {
-        const host = new URL(url).hostname.toLowerCase();
-        return host === 'xhscdn.com' || host.endsWith('.xhscdn.com');
+        const parsed = new URL(url);
+        return parsed.protocol === 'https:' && /(^|\.)(xhscdn|rednotecdn)\.com$/i.test(parsed.hostname);
     } catch (error) {
         return false;
     }

@@ -65,7 +65,7 @@ SUPPORTED_DOWNLOAD_PLATFORMS = {
 PLATFORM_MEDIA_DOMAINS = {
     'douyin': ('douyin.com', 'douyinvod.com', 'snssdk.com', 'bytecdn.cn', 'zijieapi.com'),
     'bilibili': ('bilibili.com', 'bilivideo.com', 'hdslb.com'),
-    'xiaohongshu': ('xiaohongshu.com', 'xhscdn.com'),
+    'xiaohongshu': ('xiaohongshu.com', 'xhscdn.com', 'rednotecdn.com'),
     'youtube': ('youtube.com', 'youtu.be', 'googlevideo.com'),
     'tiktok': ('tiktok.com', 'tiktokv.com', 'tiktokcdn.com', 'byteoversea.com', 'ibytedtos.com'),
     'twitter': ('twitter.com', 'x.com', 'twimg.com'),
@@ -389,8 +389,7 @@ def _run_download_job(job_id: str) -> None:
             routes.extend(((None, 'web_safari'), (None, 'android_vr'), (None, 'tv')))
         elif job['platform'] == 'tiktok':
             # 住宅代理偶发 SOCKS 失败时回退直连（本机可达 TikTok 时）
-            routes = [(proxy, None) for proxy in downloader.proxy_manager.get_proxies()[:1]]
-            routes.append((None, None))
+            routes = [(proxy, None) for proxy in downloader.tiktok_routes()]
         last_error = 'Download failed'
 
         for attempt, (proxy, client) in enumerate(routes, start=1):
@@ -538,6 +537,8 @@ def _run_download_job(job_id: str) -> None:
                 # B站等平台常见的连接中途被掐断，属于可重试的瞬时网络问题
                 'ssl', 'eof', 'reset by peer', 'broken pipe',
             ))
+            if job['platform'] == 'tiktok':
+                retryable = retryable or downloader.tiktok_retryable(last_error)
             if attempt < len(routes) and retryable:
                 continue
             break
@@ -546,7 +547,7 @@ def _run_download_job(job_id: str) -> None:
             job_id,
             status='error',
             message='下载失败',
-            error=downloader._parse_error(last_error),
+            error=downloader.platform_error(job['url'], last_error),
         )
 
 
@@ -634,6 +635,8 @@ def get_platform_referer(url: str) -> str:
     """
     if "douyin.com" in url or "douyinvod.com" in url or "aweme.snssdk.com" in url or "zjcdn.com" in url or "douyinpic.com" in url:
         return 'https://www.douyin.com/'
+    elif _host_matches_domains(urlparse(url).hostname, ('rednotecdn.com',)):
+        return 'https://www.rednote.com/'
     elif 'xhscdn.com' in url or 'xiaohongshu.com' in url:
         return 'https://www.xiaohongshu.com/'
     elif 'bilibili.com' in url or 'bilivideo.com' in url:
@@ -658,7 +661,7 @@ def detect_platform(url):
         return "youtube"
     elif "douyin.com" in url_lower:
         return "douyin"
-    elif "xiaohongshu.com" in url_lower or "xhslink.com" in url_lower:
+    elif "xiaohongshu.com" in url_lower or "xhslink.com" in url_lower or "xhslink.cn" in url_lower:
         return "xiaohongshu"
     elif (
         "twitter.com" in url_lower

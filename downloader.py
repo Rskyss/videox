@@ -44,6 +44,9 @@ from utils import (
 )
 from douyin_service import DouyinService, DouyinDownloadError
 from douyin_parser import DouyinParser
+from public_media import (
+    ShareError, XHS_SHORT_HOSTS, XHS_UNAVAILABLE, xhs_share_video, tiktok_unavailable_reason,
+)
 
 AUTO_COOKIE_DOMAINS = (
     'douyin.com',
@@ -51,6 +54,7 @@ AUTO_COOKIE_DOMAINS = (
     'kuaishou.com',
     'xiaohongshu.com',
     'xhslink.com',
+    'xhslink.cn',
     'youtube.com',
     'youtu.be',
     'bilibili.com',
@@ -181,7 +185,7 @@ class VideoDownloader:
         local_cookie = self._resolve_cookie_file(url)
         is_tiktok = self._is_tiktok_url(url)
         if is_tiktok:
-            proxy_attempts: List[Optional[str]] = list(self.proxy_manager.get_proxies()[:1]) + [None]
+            proxy_attempts = self.tiktok_routes()
         else:
             proxy_attempts = ['auto']
 
@@ -213,18 +217,12 @@ class VideoDownloader:
                         'message': '视频下载成功'
                     }
                 last_error = result.stderr if result.stderr else result.stdout
-                error_lower = (last_error or '').lower()
-                can_fallback = is_tiktok and proxy is not None and any(
-                    token in error_lower for token in (
-                        'proxy', 'socks', 'curl: (97)', 'unable to download webpage',
-                        'unexpected response',
-                    )
-                )
+                can_fallback = is_tiktok and proxy is not None and self.tiktok_retryable(last_error)
                 if can_fallback:
                     continue
                 break
 
-            error_parsed = self._parse_error(last_error)
+            error_parsed = self.platform_error(url, last_error)
             if is_douyin:
                 suggestions = self._get_douyin_download_suggestions(url)
                 if douyin_error_hint:
@@ -290,6 +288,29 @@ class VideoDownloader:
             'message': '下载失败',
             'error': self._parse_error(last_error),
         }
+
+    def tiktok_routes(self):
+        # Use the same bounded route list when parsing and when fetching the file.
+        return self.proxy_manager.get_proxies()[:2] + [None]
+
+    @staticmethod
+    def tiktok_retryable(error):
+        return any(token in error.lower() for token in (
+            'ip address is blocked', 'status code 10204', 'proxy', 'socks',
+            'timeout', 'timed out', 'curl: (97)', 'http error 403', 'http error 429',
+            'connection', 'unable to download webpage', 'unexpected response',
+            'requested format is not available', 'no video formats found',
+        ))
+
+    def platform_error(self, url, error):
+        lower = (error or '').lower()
+        if self._is_tiktok_url(url) and (
+            'ip address is blocked' in lower or 'status code 10204' in lower
+        ):
+            return tiktok_unavailable_reason(url) or (
+                'TikTok 暂未提供这条视频，请确认链接可公开播放或稍后重试'
+            )
+        return self._parse_error(error)
 
     def _parse_error(self, error_output: str) -> str:
         if not error_output:
@@ -436,8 +457,7 @@ class VideoDownloader:
             attempts.extend(self.proxy_manager.get_proxies()[:3])
             attempts.append(None)
         elif is_tiktok:
-            attempts.extend(self.proxy_manager.get_proxies()[:1])
-            attempts.append(None)
+            attempts.extend(self.tiktok_routes())
         else:
             attempts.append(None)
 
@@ -494,7 +514,7 @@ class VideoDownloader:
                         continue
                     # 最后一次尝试也失败了
                     error_output = ''.join(all_output)
-                    parsed_error = self._parse_error(error_output)
+                    parsed_error = self.platform_error(url, error_output)
                     if is_douyin:
                         suggestions = self._get_douyin_download_suggestions(url)
                         parsed_error = f"{parsed_error}\n\n💡 抖音下载建议:\n{suggestions}"
@@ -613,8 +633,8 @@ class VideoDownloader:
             args.extend(['--no-update', '--impersonate', 'chrome'])
             if proxy == 'auto':
                 self._append_proxy_args(args)
-            elif proxy:
-                args.extend(['--proxy', proxy])
+            else:
+                args.extend(['--proxy', proxy or ''])
         if self._is_bilibili_url(url):
             args.extend([
                 '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -631,6 +651,7 @@ class VideoDownloader:
             'youtu.be': 'youtube.com',
             'b23.tv': 'bilibili.com',
             'xhslink.com': 'xiaohongshu.com',
+            'xhslink.cn': 'xiaohongshu.com',
         }
         for short_domain, cookie_domain in short_domain_aliases.items():
             if short_domain in netloc:
@@ -713,6 +734,20 @@ class VideoDownloader:
                 'message': '链接验证失败',
                 'error': url_error
             }
+        if urlparse(url).hostname in XHS_SHORT_HOSTS:
+            try:
+                info = xhs_share_video(url)
+                info['title'] = self._sanitize_filename(info['title'])
+                info['size_readable'] = self._format_filesize(info['size'])
+                info['duration_readable'] = self._format_duration(info['duration'])
+                return {'success': True, 'message': '解析成功', 'video_info': info}
+            except requests.RequestException:
+                error = '暂时无法连接小红书，请稍后重试'
+            except ShareError as exc:
+                error = str(exc)
+            except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+                error = XHS_UNAVAILABLE
+            return {'success': False, 'message': '小红书解析失败', 'error': error}
         is_douyin = self.douyin_parser.is_douyin_url(url)
         if is_douyin:
             try:
@@ -864,36 +899,10 @@ class VideoDownloader:
             local_cookie = self._resolve_cookie_file(url)
 
             is_tiktok = self._is_tiktok_url(url)
-            if is_youtube:
-                routes = []
-                for proxy in self.proxy_manager.get_proxies()[:2]:
-                    routes.extend([
-                        (proxy, 'web_safari'),
-                        (proxy, 'mweb'),
-                    ])
-                routes.extend([
-                    (None, 'web_safari'),
-                    (None, 'tv'),
-                ])
-            elif is_tiktok:
-                # 先走代理，SOCKS/网页异常时再直连回退
-                routes = [(proxy, None) for proxy in self.proxy_manager.get_proxies()[:1]]
-                routes.append((None, None))
-            else:
-                routes = [(None, None)]
-
-            result = None
-            error_msg = ''
-            for route_index, (proxy, client) in enumerate(routes):
+            routes = self.tiktok_routes() if is_tiktok else [None]
+            for route_index, proxy in enumerate(routes):
                 cmd = [YTDLP_CMD, "-j", "--no-playlist", "--no-update"]
-                if is_youtube:
-                    cmd.extend(self.youtube_args(proxy, client))
-                elif is_tiktok:
-                    cmd.extend(self._platform_specific_args(url, proxy=proxy))
-                    # 不加 -f 限制：拿到完整格式列表，才能按 360/720/1080 分别估算体积
-                else:
-                    cmd.extend(self._platform_specific_args(url))
-                    # 不加 -f 限制：拿到完整格式列表，才能按 360/720/1080 分别估算体积
+                cmd.extend(self._platform_specific_args(url, proxy=proxy))
                 if resolved_browser and not local_cookie:
                     cmd.extend(["--cookies-from-browser", resolved_browser])
                 if local_cookie:
@@ -904,41 +913,28 @@ class VideoDownloader:
                     cmd.extend(["-f", TWITTER_FORMAT_SELECTOR])
                 cmd.append(url)
 
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    env=ytdlp_subprocess_env(),
-                )
+                try:
+                    result = subprocess.run(
+                        cmd, capture_output=True, text=True, timeout=15 if is_tiktok else 30,
+                        env=ytdlp_subprocess_env(),
+                    )
+                except subprocess.TimeoutExpired:
+                    if route_index + 1 < len(routes):
+                        continue
+                    if not is_tiktok:
+                        raise
+                    return {'success': False, 'message': '解析超时', 'error': 'TikTok 连接超时，请稍后重试'}
 
                 if result.returncode == 0:
                     break
-
-                # 机器人校验、代理瞬时失败和 EJS 挑战偶尔会失败，允许切换线路重试。
-                error_msg = result.stderr if result.stderr else result.stdout
-                error_lower = error_msg.lower()
-                is_retryable = any(token in error_lower for token in (
-                    'bot', 'sign in', 'nchallengeinput', 'challenge solver',
-                    'could not solve',
-                    'proxy', 'socks', 'curl: (97)', 'unable to download webpage',
-                    'unexpected response',
-                ))
-
-                if route_index == len(routes) - 1 or not is_retryable:
+                error_msg = result.stderr or result.stdout or ''
+                if route_index + 1 == len(routes) or not self.tiktok_retryable(error_msg):
                     return {
                         'success': False,
                         'message': '视频解析失败',
-                        'error': self._parse_error(error_msg)
+                        'error': self.platform_error(url, error_msg)
                     }
-                # 否则切换客户端或代理线路继续尝试。
 
-            if result is None or result.returncode != 0:
-                return {
-                    'success': False,
-                    'message': '视频解析失败',
-                    'error': self._parse_error(error_msg)
-                }
             video_data = json.loads(result.stdout)
             title = video_data.get('title', '未命名视频')
             title = self._sanitize_filename(title)

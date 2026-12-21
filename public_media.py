@@ -1,9 +1,11 @@
 """Read public share pages without forwarding user cookies or arbitrary redirects."""
+from contextlib import closing
 import json
 import re
 from urllib.parse import urljoin, urlsplit
 
 import requests
+from curl_cffi import requests as curl_requests
 
 
 XHS_SHORT_HOSTS = ('xhslink.com', 'xhslink.cn', 'www.xhslink.com', 'www.xhslink.cn')
@@ -48,7 +50,32 @@ def _video_stream(note):
     return '', {}
 
 
-def xhs_share_video(url):
+def _xhs_public_page(url, proxies):
+    """直连超时或区域站点返回临时错误时，用既有代理重试原始公开地址。"""
+    options = dict(headers={'User-Agent': MOBILE_UA}, allow_redirects=False)
+    try:
+        page = requests.get(url, timeout=(4, 8), **options)
+    except (requests.ConnectionError, requests.Timeout):
+        if not proxies:
+            raise
+    else:
+        location = urlsplit(page.headers.get('Location', ''))
+        if not (proxies and page.is_redirect and urlsplit(url).hostname in ('www.rednote.com', 'rednote.com')
+                and location.path == '/website-login/error'):
+            return page
+        page.close()
+
+    # 代理偶尔在 SOCKS 握手时断开，限制每一跳的重试次数。
+    for attempt in range(2):
+        try:
+            return curl_requests.get(url, proxy=proxies[attempt % len(proxies)],
+                                     impersonate='safari_ios', timeout=6, **options)
+        except curl_requests.exceptions.RequestException:
+            if attempt:
+                raise requests.ConnectionError('Public share temporarily unavailable') from None
+
+
+def xhs_share_video(url, proxies=()):
     """Allow a short-link redirect and one regional redirect to the same note."""
     source = urlsplit(url)
     if source.netloc.lower() not in XHS_SHORT_HOSTS:
@@ -56,12 +83,11 @@ def xhs_share_video(url):
     current = source._replace(scheme='https').geturl()
     note_id = None
     for hop in range(3):
-        with requests.get(current, headers={'User-Agent': MOBILE_UA},
-                          allow_redirects=False, timeout=(4, 8)) as page:
+        with closing(_xhs_public_page(current, proxies)) as page:
             if page.status_code == 200 and note_id:
                 note = _mobile_note(page.content.decode('utf-8', 'replace'))
                 break
-            if not page.is_redirect or hop == 2:
+            if page.status_code not in (301, 302, 303, 307, 308) or 'Location' not in page.headers or hop == 2:
                 raise ShareError(XHS_UNAVAILABLE)
             target = urlsplit(urljoin(current, page.headers['Location']))
             match = re.fullmatch(r'/(?:discovery/item|explore)/([a-f0-9]{24})/?', target.path)

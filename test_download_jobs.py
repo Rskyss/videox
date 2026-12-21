@@ -715,6 +715,108 @@ class DownloadJobTestCase(unittest.TestCase):
         with open(output_file, 'rb') as handle:
             self.assertEqual(handle.read(), b'1234567890')
 
+    def ready_file(self):
+        directory = tempfile.mkdtemp(dir=app_module.DOWNLOAD_JOB_ROOT)
+        path = os.path.join(directory, 'test.mp4')
+        with open(path, 'wb') as output:
+            output.write(b'abcdefghij' * 60000)
+        app_module.download_jobs['sample'] = dict(
+            status='ready', job_dir=directory, file_path=path, file_size=600000,
+        )
+        return '/download-jobs/sample/file'
+
+    def test_file_range_can_resume_until_acknowledged(self):
+        url = self.ready_file()
+        with self.client.head(url) as head:
+            self.assertEqual(head.headers['Content-Length'], '600000')
+        with self.client.get(url, headers={'Range': 'bytes=0-'}) as first:
+            self.assertEqual(first.status_code, 206)
+            tag = first.headers['ETag']
+            next(iter(first.response))
+        with self.client.get(url, headers={'Range': 'bytes=599995-', 'If-Range': tag}) as tail:
+            self.assertEqual(tail.status_code, 206)
+            self.assertEqual(tail.headers['Content-Range'], 'bytes 599995-599999/600000')
+            self.assertEqual(tail.data, b'fghij')
+        self.assertEqual(self.client.get(url, headers={'Range': 'bytes=600000-'}).status_code, 416)
+        self.assertEqual(self.client.delete(url).status_code, 204)
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_job_resume_when_reverse_proxy_strips_standard_range(self):
+        url = self.ready_file()
+        with self.client.get(url, headers={'X-Download-Range': 'bytes=599998-'}) as tail:
+            self.assertEqual(tail.status_code, 206)
+            self.assertEqual(tail.data, b'ij')
+
+    def test_douyin_resume_when_reverse_proxy_strips_standard_range(self):
+        session = _RangeSession(_RangeResponse('bytes 2-4/5', [b'234']))
+        with mock.patch.object(app_module.requests, 'Session', return_value=session):
+            with self.client.get('/proxy-download', query_string={'video_url': 'https://aweme.snssdk.com/test'},
+                                 headers={'X-Download-Range': 'bytes=2-', 'X-Download-If-Range': '"v1"'}) as tail:
+                self.assertEqual(tail.status_code, 206)
+                self.assertEqual(tail.data, b'234')
+                self.assertEqual(session.requests[0][1]['headers']['If-Range'], '"v1"')
+
+    def test_file_interrupted_legacy_get_can_resume(self):
+        url = self.ready_file()
+        with self.client.get(url) as initial:
+            next(iter(initial.response))
+        with self.client.get(url, headers={'Range': 'bytes=599998-'}) as tail:
+            self.assertEqual(tail.data, b'ij')
+
+    def douyin_request(self, range_header, sessions):
+        with mock.patch.object(app_module.requests, 'Session', side_effect=sessions), \
+                app_module.app.test_request_context('/', headers={'Range': range_header}):
+            response = app_module.proxy_direct_download('https://aweme.snssdk.com/test', 'test.mp4')
+            with app_module.app.make_response(response) as result:
+                return result.status_code, result.headers, result.data
+
+    def test_xhs_proxy_retries_timeout_before_headers(self):
+        media = _RangeResponse('', [b'test'], status_code=200)
+        media.headers = {'Content-Length': '4'}
+        with mock.patch.object(app_module.requests, 'get', side_effect=[
+            app_module.requests.Timeout(), media,
+        ]) as get:
+            with self.client.get('/proxy-download', query_string={
+                'video_url': 'https://sns-video-v6.xhscdn.com/test.mp4',
+            }) as result:
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.data, b'test')
+                self.assertTrue(media.closed)
+        self.assertEqual(get.call_count, 2)
+        self.assertLessEqual(get.call_args.kwargs['timeout'][1], 10)
+
+    def test_douyin_browser_resume_and_transient_reopen(self):
+        initial = _RangeSession(_RangeResponse('bytes 3-9/10', [b'34']))
+        failed = _RangeSession(None)
+        failed.get = mock.Mock(side_effect=app_module.requests.Timeout())
+        last = _RangeSession(_RangeResponse('bytes 5-9/10', [b'56789']))
+        status, headers, data = self.douyin_request('bytes=3-', [initial, failed, last])
+        self.assertEqual(status, 206)
+        self.assertEqual(headers['Content-Range'], 'bytes 3-9/10')
+        self.assertEqual(headers['Content-Length'], '7')
+        self.assertEqual(initial.requests[0][1]['headers']['Range'], 'bytes=3-')
+        self.assertEqual(last.requests[0][1]['headers']['Range'], 'bytes=5-')
+        self.assertEqual(data, b'3456789')
+
+    def test_douyin_bounded_request_does_not_stream_past_end(self):
+        session = _RangeSession(_RangeResponse('bytes 2-9/10', [b'23456789']))
+        status, headers, data = self.douyin_request('bytes=2-4', [session])
+        self.assertEqual((status, headers['Content-Range'], data), (206, 'bytes 2-4/10', b'234'))
+
+    def test_douyin_range_rejects_changed_validator(self):
+        media = _RangeResponse('bytes 3-9/10', [b'3456789'])
+        media.headers['ETag'] = '"new"'
+        with mock.patch.object(app_module.requests, 'Session', return_value=_RangeSession(media)):
+            with self.assertRaises(app_module.requests.RequestException):
+                app_module._open_douyin_range('https://aweme.snssdk.com/test', {}, None, 3, True, '"old"')
+        self.assertTrue(media.closed)
+
+    def test_douyin_range_rejects_wrong_start(self):
+        bad = _RangeSession(_RangeResponse('bytes 0-9/10', [b'0123456789']))
+        status, _, _ = self.douyin_request('bytes=3-', [bad])
+        self.assertGreaterEqual(status, 400)
+        self.assertTrue(bad.closed)
+
     def test_content_range_total_uses_complete_file_size(self):
         response = _RangeResponse('bytes 524288-1048575/3158344', [])
         self.assertEqual(app_module._content_range_total(response), 3158344)

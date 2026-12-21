@@ -736,7 +736,7 @@ class VideoDownloader:
             }
         if urlparse(url).hostname in XHS_SHORT_HOSTS:
             try:
-                info = xhs_share_video(url)
+                info = xhs_share_video(url, self.proxy_manager.get_proxies()[:2])
                 info['title'] = self._sanitize_filename(info['title'])
                 info['size_readable'] = self._format_filesize(info['size'])
                 info['duration_readable'] = self._format_duration(info['duration'])

@@ -10,6 +10,7 @@ import json
 import requests
 import sys
 from pathlib import Path
+from time import monotonic
 from typing import Dict, Generator, Optional, List
 from urllib.parse import urlparse
 from datetime import datetime, timedelta
@@ -117,6 +118,43 @@ class ProxyManager:
         return proxies[0] if proxies else None
 
 
+def _twitter_media_size(media_url: str, exact_size: int = 0) -> int:
+    """只查询选中的公开 MP4，不跟随跳转或下载文件体。"""
+    parsed = urlparse(media_url)
+    if (parsed.scheme != 'https' or parsed.netloc.lower() != 'video.twimg.com'
+            or not parsed.path.lower().endswith('.mp4')):
+        return 0
+
+    if isinstance(exact_size, int) and exact_size > 0:
+        return exact_size
+
+    headers = {'Accept-Encoding': 'identity', 'Referer': 'https://twitter.com/'}
+    for method in ('HEAD', 'GET'):
+        try:
+            if method == 'HEAD':
+                response = requests.head(media_url, headers=headers, allow_redirects=False, timeout=1.5)
+            else:
+                response = requests.get(media_url, headers={**headers, 'Range': 'bytes=0-0'},
+                                        stream=True, allow_redirects=False, timeout=1.5)
+            with response:
+                if response.status_code in (405, 501):
+                    continue
+                content_type = response.headers.get('Content-Type', '').split(';')[0].lower()
+                if content_type and content_type not in ('video/mp4', 'application/octet-stream'):
+                    return 0
+                if response.status_code == 206:
+                    match = re.fullmatch(r'bytes 0-0/([0-9]+)', response.headers.get('Content-Range', ''), re.I)
+                    return int(match[1]) if match else 0
+                if response.status_code != 200:
+                    return 0
+                size = int(response.headers.get('Content-Length') or 0)
+                if size > 0:
+                    return size
+        except (requests.RequestException, ValueError):
+            return 0
+    return 0
+
+
 class VideoDownloader:
     def __init__(self):
         self.cookie_browser_order = self._load_cookie_browser_order()
@@ -128,6 +166,10 @@ class VideoDownloader:
         self.douyin_parser = DouyinParser()
         self.local_cookie_file = LOCAL_COOKIES_FILE
         self.proxy_manager = ProxyManager()
+
+    def youtube_proxies(self):
+        """优先使用直连，网络异常时再使用配置的代理。"""
+        return [None, *self.proxy_manager.get_proxies()[:3]]
 
     def youtube_args(
         self,
@@ -255,13 +297,13 @@ class VideoDownloader:
 
     def _download_youtube_with_retry(self, url: str, directory: str, cookies_from_browser: str = None, is_douyin: bool = False, douyin_error_hint: str = None) -> Dict:
         """
-        YouTube下载带重试机制：已验证代理优先，最后降级到直连。
+        YouTube 下载优先直连，失败后切换代理。
         """
         resolved_browser = self._resolve_cookie_browser(url, cookies_from_browser)
         output_template = os.path.join(directory, "%(title)s.%(ext)s")
         local_cookie = self._resolve_cookie_file(url)
 
-        attempts = self.proxy_manager.get_proxies()[:3] + [None]
+        attempts = self.youtube_proxies()
         last_error = ''
         for proxy in attempts:
             cmd = [YTDLP_CMD, url, "-o", output_template]
@@ -454,8 +496,7 @@ class VideoDownloader:
         is_tiktok = self._is_tiktok_url(url)
         attempts = []
         if is_youtube:
-            attempts.extend(self.proxy_manager.get_proxies()[:3])
-            attempts.append(None)
+            attempts.extend(self.youtube_proxies())
         elif is_tiktok:
             attempts.extend(self.tiktok_routes())
         else:
@@ -808,13 +849,19 @@ class VideoDownloader:
         """轻量解析 YouTube 元数据，下载阶段始终交回服务器 yt-dlp。"""
         resolved_browser = self._resolve_cookie_browser(url, cookies_from_browser)
         local_cookie = self._resolve_cookie_file(url)
-        routes = []
+        # 首次只提取标题、时长和封面。完整格式和分片清单由下载任务按清晰度提取。
+        routes = [(None, 'web_safari;skip=hls,dash;player_skip=js')]
         for proxy in self.proxy_manager.get_proxies()[:2]:
             routes.extend([(proxy, 'web_safari'), (proxy, 'mweb')])
         routes.extend([(None, 'web_safari'), (None, 'tv')])
         last_error = ''
 
-        for proxy, client in routes:
+        # 所有线路共享请求时限，给公网反向代理的 60 秒超时留出余量。
+        deadline = monotonic() + 50
+        for index, (proxy, client) in enumerate(routes):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
             cmd = [
                 YTDLP_CMD,
                 '--no-playlist',
@@ -832,13 +879,14 @@ class VideoDownloader:
                 cmd.extend(['--cookies', local_cookie])
             cmd.append(url)
 
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                env=ytdlp_subprocess_env(),
-            )
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=min(remaining, 10 if index == 0 else 15),
+                    env=ytdlp_subprocess_env(),
+                )
+            except subprocess.TimeoutExpired:
+                last_error = 'YouTube metadata request timed out'
+                continue
             metadata = None
             output_text = result.stdout.strip()
             try:
@@ -970,7 +1018,11 @@ class VideoDownloader:
                         total_size += fmt_size
                 if total_size > 0:
                     filesize = total_size
-            if not filesize or filesize <= 0:
+            if is_twitter_url(url):
+                # yt-dlp 的 filesize_approx 是码率估算，其他格式的大小也不能代表此文件。
+                exact_size = video_data.get('filesize') if download_url == video_data.get('url') else 0
+                filesize = 0 if is_dash else _twitter_media_size(download_url, exact_size)
+            elif not filesize or filesize <= 0:
                 formats = video_data.get('formats', [])
                 max_filesize = 0
                 for fmt in formats:

@@ -383,10 +383,10 @@ def _run_download_job(job_id: str) -> None:
         # SSL EOF 中断），整个任务直接判定失败。这里给普通平台也留几次完整重试。
         routes = [(None, None)] * 3
         if job['platform'] == 'youtube':
-            routes = []
+            routes = [(None, 'web_safari')]
             for proxy in downloader.proxy_manager.get_proxies()[:3]:
                 routes.extend(((proxy, 'web_safari'), (proxy, 'android_vr')))
-            routes.extend(((None, 'web_safari'), (None, 'android_vr'), (None, 'tv')))
+            routes.extend(((None, 'android_vr'), (None, 'tv')))
         elif job['platform'] == 'tiktok':
             # 住宅代理偶发 SOCKS 失败时回退直连（本机可达 TikTok 时）
             routes = [(proxy, None) for proxy in downloader.tiktok_routes()]
@@ -527,16 +527,7 @@ def _run_download_job(job_id: str) -> None:
                 output_tail.append('Downloaded file does not exist')
 
             last_error = _download_failure_summary(output_tail) or 'Download failed'
-            retryable = any(token in last_error.lower() for token in (
-                'bot', 'sign in', 'challenge', 'proxy', 'socks', 'curl: (97)',
-                'timeout', 'timed out',
-                'connection', 'network', 'http error 403', 'http error 429',
-                'unable to download webpage', 'unexpected response',
-                'requested format is not available', 'only images are available',
-                'no video formats found',
-                # B站等平台常见的连接中途被掐断，属于可重试的瞬时网络问题
-                'ssl', 'eof', 'reset by peer', 'broken pipe',
-            ))
+            retryable = _retryable_download_error(last_error)
             if job['platform'] == 'tiktok':
                 retryable = retryable or downloader.tiktok_retryable(last_error)
             if attempt < len(routes) and retryable:
@@ -549,6 +540,18 @@ def _run_download_job(job_id: str) -> None:
             message='下载失败',
             error=downloader.platform_error(job['url'], last_error),
         )
+
+
+def _retryable_download_error(message: str) -> bool:
+    """后台任务和旧下载接口共用可切换线路的错误判断。"""
+    lower = message.lower()
+    return any(token in lower for token in (
+        'bot', 'sign in', 'challenge', 'proxy', 'socks', 'curl: (97)', 'could not solve',
+        'timeout', 'timed out', 'connection', 'network', 'http error 403', 'http error 429',
+        'unable to download webpage', 'unexpected response',
+        'requested format is not available', 'only images are available', 'no video formats found',
+        'ssl', 'eof', 'reset by peer', 'broken pipe',
+    ))
 
 
 def _download_failure_summary(output_tail) -> str:
@@ -1543,7 +1546,7 @@ def download_with_ytdlp(video_url: str, filename: str, quality: str = '720'):
             or 'x.com' in url_lower
             or 'twimg.com' in url_lower
         )
-        youtube_attempts = downloader.proxy_manager.get_proxies()[:3] + [None] if is_youtube else [None]
+        youtube_attempts = downloader.youtube_proxies() if is_youtube else [None]
         max_retries = len(youtube_attempts)
         result = None
         if quality not in YOUTUBE_QUALITY_SELECTORS:
@@ -1593,27 +1596,10 @@ def download_with_ytdlp(video_url: str, filename: str, quality: str = '720'):
             if result.returncode == 0:
                 break
 
-            # 机器人校验和 EJS 挑战偶尔会瞬时失败，允许自动切换线路。
-            error_msg = result.stderr if result.stderr else result.stdout
-            error_lower = error_msg.lower()
-            is_bot_check = any(token in error_lower for token in (
-                'bot', 'sign in', 'nchallengeinput', 'challenge solver',
-                'could not solve',
-            ))
-
-            app.logger.warning(f"[尝试 {attempt + 1}/{max_retries}] 下载失败 - 是否bot错误: {is_bot_check}")
-
-            # 如果是最后一次尝试或不是反机器人错误,抛出异常
-            if attempt == max_retries - 1:
-                app.logger.error(f"[尝试 {attempt + 1}/{max_retries}] 已达最大重试次数,下载失败")
-                raise Exception(f"yt-dlp download failed: {sanitize_sensitive_output(result.stderr)[:500]}")
-
-            if not is_bot_check:
-                app.logger.error(f"[尝试 {attempt + 1}/{max_retries}] 非bot错误,直接失败: {sanitize_sensitive_output(error_msg)[:100]}")
-                raise Exception(f"yt-dlp download failed: {sanitize_sensitive_output(result.stderr)[:500]}")
-
-            # 否则继续重试(会自动切换到下一个代理)
-            app.logger.warning(f"[尝试 {attempt + 1}/{max_retries}] Bot错误,切换代理重试...")
+            error_msg = result.stderr or result.stdout or ''
+            if attempt + 1 == max_retries or not _retryable_download_error(error_msg):
+                raise Exception(f"yt-dlp download failed: {sanitize_sensitive_output(error_msg)[:500]}")
+            app.logger.warning(f"[尝试 {attempt + 1}/{max_retries}] 下载线路失败，切换代理重试")
 
         if result.returncode != 0:
             raise Exception(f"yt-dlp download failed after {max_retries} attempts")
